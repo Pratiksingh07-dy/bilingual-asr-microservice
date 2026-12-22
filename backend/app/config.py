@@ -7,10 +7,13 @@ class Settings(BaseSettings):
     vad_threshold: float = 0.2
     silero_vad_onnx_path: str = "models/silero_vad.onnx"
 
-    slm_backend: str = "vllm"  # "vllm" | "gguf" | "passthrough"
+    # SLM configuration: "gguf" (self-contained CPU/container), "vllm" (GPU server), or "passthrough"
+    slm_backend: str = "gguf"
+    gguf_model_path: str = "models/Qwen2.5-1.5B-Instruct-Q4_K_M.gguf"
+
+    # Used only if slm_backend == "vllm"
     vllm_base_url: str = "http://localhost:8001/v1"
-    vllm_model_name: str = "Qwen/Qwen2.5-1.5B-Instruct-AWQ"
-    gguf_model_path: str = "models/qwen2.5-1.5b-instruct-q4_k_m.gguf"
+    vllm_model_name: str = "Qwen/Qwen2.5-1.5B-Instruct"
 
     class Config:
         env_file = ".env"
