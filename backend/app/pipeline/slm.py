@@ -15,6 +15,7 @@ class SLMRefiner:
     def __init__(self):
         self.backend = settings.slm_backend.lower()
         self.llm = None
+        print(f"[SLM] Initialized with backend={self.backend!r}")
 
         if self.backend == "gguf":
             from llama_cpp import Llama
@@ -43,25 +44,35 @@ class SLMRefiner:
         ]
 
         if self.backend == "vllm":
-            async with httpx.AsyncClient(timeout=30.0) as client:
-                resp = await client.post(
-                    f"{settings.vllm_base_url}/chat/completions",
-                    json={
-                        "model": settings.vllm_model_name,
-                        "messages": messages,
-                        "temperature": 0.0,
-                        "max_tokens": 256,
-                    },
-                )
-                resp.raise_for_status()
-                return resp.json()["choices"][0]["message"]["content"].strip()
+            try:
+                async with httpx.AsyncClient(timeout=30.0) as client:
+                    resp = await client.post(
+                        f"{settings.vllm_base_url}/chat/completions",
+                        json={
+                            "model": settings.vllm_model_name,
+                            "messages": messages,
+                            "temperature": 0.0,
+                            "max_tokens": 256,
+                        },
+                    )
+                    resp.raise_for_status()
+                    return resp.json()["choices"][0]["message"]["content"].strip()
+            except Exception as e:
+                print(f"[SLM][vLLM] Error ({settings.vllm_base_url}): {e}")
+                print("[SLM] Falling back to raw ASR transcript.")
+                return en_text or hi_text
 
         if self.backend == "gguf" and self.llm is not None:
-            out = self.llm.create_chat_completion(
-                messages=messages,
-                temperature=0.0,
-                max_tokens=256,
-            )
-            return out["choices"][0]["message"]["content"].strip()
+            try:
+                out = self.llm.create_chat_completion(
+                    messages=messages,
+                    temperature=0.0,
+                    max_tokens=256,
+                )
+                return out["choices"][0]["message"]["content"].strip()
+            except Exception as e:
+                print(f"[SLM][GGUF] Error: {e}")
+                print("[SLM] Falling back to raw ASR transcript.")
+                return en_text or hi_text
 
-        return hi_text or en_text
+        return en_text or hi_text
