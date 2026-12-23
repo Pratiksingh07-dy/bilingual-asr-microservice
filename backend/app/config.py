@@ -4,7 +4,7 @@ from pydantic_settings import BaseSettings
 class Settings(BaseSettings):
     sample_rate: int = 16000
     vad_chunk_samples: int = 512
-    vad_threshold: float = 0.2
+    vad_threshold: float = 0.35  # Raised from 0.2 to filter out distant background voices
     silero_vad_onnx_path: str = "models/silero_vad.onnx"
 
     # SLM configuration: "gguf" (self-contained CPU/container), "vllm" (GPU server), or "passthrough"

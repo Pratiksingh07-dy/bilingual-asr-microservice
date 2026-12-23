@@ -1,123 +1,229 @@
 import { useRef, useState } from "react";
-import { transcribeAudio } from "./services/api";
 import "./App.css";
 
-// Helper: decode any browser audio Blob and encode as 16kHz mono PCM WAV
-async function blobToWavFile(blob, targetRate = 16000) {
-  const arrayBuffer = await blob.arrayBuffer();
-  const audioCtx = new (window.AudioContext || window.webkitAudioContext)();
-  const audioBuffer = await audioCtx.decodeAudioData(arrayBuffer);
+const API_BASE = "http://127.0.0.1:8000";
+const WS_URL = "ws://127.0.0.1:8000/v1/stream";
+const TARGET_SR = 16000;
 
-  const offlineCtx = new OfflineAudioContext(
-    1,
-    Math.ceil(audioBuffer.duration * targetRate),
-    targetRate
-  );
-  const source = offlineCtx.createBufferSource();
-  source.buffer = audioBuffer;
-  source.connect(offlineCtx.destination);
-  source.start();
-  const rendered = await offlineCtx.startRendering();
-  await audioCtx.close();
-
-  const samples = rendered.getChannelData(0);
-  const buffer = new ArrayBuffer(44 + samples.length * 2);
-  const view = new DataView(buffer);
-
-  const writeStr = (offset, str) => {
-    for (let i = 0; i < str.length; i++) {
-      view.setUint8(offset + i, str.charCodeAt(i));
+function downsampleToInt16(float32Buffer, inputSampleRate, targetSampleRate) {
+  if (inputSampleRate === targetSampleRate) {
+    const out = new Int16Array(float32Buffer.length);
+    for (let i = 0; i < float32Buffer.length; i++) {
+      const s = Math.max(-1, Math.min(1, float32Buffer[i]));
+      out[i] = s < 0 ? s * 0x8000 : s * 0x7fff;
     }
-  };
-
-  writeStr(0, "RIFF");
-  view.setUint32(4, 36 + samples.length * 2, true);
-  writeStr(8, "WAVE");
-  writeStr(12, "fmt ");
-  view.setUint32(16, 16, true);
-  view.setUint16(20, 1, true); // PCM
-  view.setUint16(22, 1, true); // Mono
-  view.setUint32(24, targetRate, true);
-  view.setUint32(28, targetRate * 2, true);
-  view.setUint16(32, 2, true);
-  view.setUint16(34, 16, true);
-  writeStr(36, "data");
-  view.setUint32(40, samples.length * 2, true);
-
-  let offset = 44;
-  for (let i = 0; i < samples.length; i++, offset += 2) {
-    const s = Math.max(-1, Math.min(1, samples[i]));
-    view.setInt16(offset, s < 0 ? s * 0x8000 : s * 0x7fff, true);
+    return out;
   }
 
-  return new File([buffer], "recording.wav", { type: "audio/wav" });
+  const ratio = inputSampleRate / targetSampleRate;
+  const newLength = Math.round(float32Buffer.length / ratio);
+  const out = new Int16Array(newLength);
+
+  for (let i = 0; i < newLength; i++) {
+    const start = Math.round(i * ratio);
+    const end = Math.min(Math.round((i + 1) * ratio), float32Buffer.length);
+    let sum = 0;
+    let count = 0;
+    for (let j = start; j < end; j++) {
+      sum += float32Buffer[j];
+      count++;
+    }
+    const avg = count > 0 ? sum / count : 0;
+    const s = Math.max(-1, Math.min(1, avg));
+    out[i] = s < 0 ? s * 0x8000 : s * 0x7fff;
+  }
+  return out;
 }
 
 export default function App() {
-  const [recording, setRecording] = useState(false);
-  const [loading, setLoading] = useState(false);
+  const [isRecording, setIsRecording] = useState(false);
+  const [isProcessing, setIsProcessing] = useState(false);
+  const [transcript, setTranscript] = useState("");
+  const [metrics, setMetrics] = useState(null);
   const [error, setError] = useState("");
-  const [result, setResult] = useState(null);
 
-  const mediaRecorderRef = useRef(null);
-  const chunksRef = useRef([]);
+  const wsRef = useRef(null);
+  const audioCtxRef = useRef(null);
+  const processorRef = useRef(null);
+  const streamRef = useRef(null);
+  const sourceRef = useRef(null);
   const fileInputRef = useRef(null);
+  const isStoppingRef = useRef(false);
 
-  const handleTranscribe = async (file) => {
-    setError("");
-    setLoading(true);
-    try {
-      const data = await transcribeAudio(file);
-      setResult(data);
-    } catch (err) {
-      setError(err.message || "Transcription failed.");
-    } finally {
-      setLoading(false);
+  const cleanupAudio = () => {
+    isStoppingRef.current = true;
+
+    if (processorRef.current) {
+      processorRef.current.onaudioprocess = null;
+      try {
+        processorRef.current.disconnect();
+      } catch (_) {}
+      processorRef.current = null;
+    }
+    if (sourceRef.current) {
+      try {
+        sourceRef.current.disconnect();
+      } catch (_) {}
+      sourceRef.current = null;
+    }
+    if (streamRef.current) {
+      streamRef.current.getTracks().forEach((t) => {
+        t.enabled = false;
+        t.stop();
+      });
+      streamRef.current = null;
+    }
+    if (audioCtxRef.current) {
+      const ctx = audioCtxRef.current;
+      audioCtxRef.current = null;
+      if (ctx.state !== "closed") {
+        ctx.close().catch(() => {});
+      }
     }
   };
 
   const startRecording = async () => {
     setError("");
-    try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      const recorder = new MediaRecorder(stream);
-      chunksRef.current = [];
+    setTranscript("");
+    setMetrics(null);
+    isStoppingRef.current = false;
 
-      recorder.ondataavailable = (e) => {
-        if (e.data.size > 0) chunksRef.current.push(e.data);
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: false, // Prevents mic from boosting quiet, distant voices
+        },
+      });
+      if (isStoppingRef.current) {
+        stream.getTracks().forEach((t) => t.stop());
+        return;
+      }
+      streamRef.current = stream;
+
+      const ws = new WebSocket(WS_URL);
+      ws.binaryType = "arraybuffer";
+      wsRef.current = ws;
+
+      ws.onopen = () => {
+        if (isStoppingRef.current) {
+          cleanupAudio();
+          ws.close();
+          return;
+        }
+        const AudioCtx = window.AudioContext || window.webkitAudioContext;
+        const audioCtx = new AudioCtx();
+        audioCtxRef.current = audioCtx;
+
+        const source = audioCtx.createMediaStreamSource(stream);
+        sourceRef.current = source;
+
+        const processor = audioCtx.createScriptProcessor(4096, 1, 1);
+        processorRef.current = processor;
+
+        processor.onaudioprocess = (event) => {
+          if (isStoppingRef.current) return;
+          if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) return;
+          const inputData = event.inputBuffer.getChannelData(0);
+          const pcm16 = downsampleToInt16(inputData, audioCtx.sampleRate, TARGET_SR);
+          wsRef.current.send(pcm16.buffer);
+        };
+
+        source.connect(processor);
+        processor.connect(audioCtx.destination);
+        setIsRecording(true);
       };
 
-      recorder.onstop = async () => {
-        const blob = new Blob(chunksRef.current, { type: "audio/webm" });
-        stream.getTracks().forEach((track) => track.stop());
-        try {
-          const wavFile = await blobToWavFile(blob, 16000);
-          handleTranscribe(wavFile);
-        } catch (err) {
-          setError("Failed to convert recording to WAV: " + err.message);
+      ws.onmessage = (event) => {
+        const data = JSON.parse(event.data);
+        if (data.type === "error") {
+          setError(data.message || "Streaming error occurred.");
+          setIsProcessing(false);
+          return;
+        }
+        if (data.type === "partial" || data.type === "final") {
+          if (data.transcript) setTranscript(data.transcript);
+          setMetrics({
+            language: data.language || "-",
+            rtf: data.rtf ?? "-",
+            audio_duration: data.audio_duration ?? 0,
+          });
+        }
+        if (data.type === "done") {
+          setIsProcessing(false);
+          if (wsRef.current) {
+            wsRef.current.close();
+            wsRef.current = null;
+          }
         }
       };
 
-      mediaRecorderRef.current = recorder;
-      recorder.start();
-      setRecording(true);
+      ws.onerror = () => {
+        setError("WebSocket connection failed. Make sure the backend is running on port 8000.");
+        cleanupAudio();
+        setIsRecording(false);
+        setIsProcessing(false);
+      };
+
+      ws.onclose = () => {
+        cleanupAudio();
+        setIsRecording(false);
+        setIsProcessing(false);
+        wsRef.current = null;
+      };
     } catch (err) {
-      setError("Microphone access denied: " + err.message);
+      setError(`Microphone error: ${err.message}`);
+      cleanupAudio();
+      setIsRecording(false);
     }
   };
 
   const stopRecording = () => {
-    if (mediaRecorderRef.current && mediaRecorderRef.current.state !== "inactive") {
-      mediaRecorderRef.current.stop();
-      setRecording(false);
+    setIsRecording(false);
+    setIsProcessing(true);
+    cleanupAudio(); // Immediately cuts off mic & hardware indicator
+
+    if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+      wsRef.current.send("END");
+    } else {
+      setIsProcessing(false);
     }
   };
 
-  const handleFileChange = (e) => {
-    const file = e.target.files?.[0];
-    if (file) {
-      handleTranscribe(file);
-      e.target.value = "";
+  const handleFileUpload = async (event) => {
+    const file = event.target.files?.[0];
+    if (!file) return;
+
+    setError("");
+    setTranscript("");
+    setMetrics(null);
+    setIsProcessing(true);
+
+    try {
+      const formData = new FormData();
+      formData.append("file", file);
+
+      const res = await fetch(`${API_BASE}/v1/transcribe`, {
+        method: "POST",
+        body: formData,
+      });
+      if (!res.ok) {
+        const errData = await res.json().catch(() => ({}));
+        throw new Error(errData.detail || `Server error (${res.status})`);
+      }
+      const data = await res.json();
+      setTranscript(data.transcript || "");
+      setMetrics({
+        language: data.language || "-",
+        rtf: data.rtf ?? "-",
+        audio_duration: data.audio_duration ?? 0,
+      });
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setIsProcessing(false);
+      event.target.value = "";
     }
   };
 
@@ -136,28 +242,33 @@ export default function App() {
         </div>
 
         <div className="controls">
-          <button
-            className={recording ? "btn btn-stop" : "btn btn-primary"}
-            onClick={recording ? stopRecording : startRecording}
-            disabled={loading}
-          >
-            {recording ? "Stop Recording" : "Start Recording"}
-          </button>
+          {!isRecording ? (
+            <button
+              className="btn btn-primary"
+              onClick={startRecording}
+              disabled={isProcessing}
+            >
+              {isProcessing ? "Finalizing..." : "Start Recording"}
+            </button>
+          ) : (
+            <button className="btn btn-stop" onClick={stopRecording}>
+              Stop Recording
+            </button>
+          )}
 
           <button
             className="btn btn-secondary"
             onClick={() => fileInputRef.current?.click()}
-            disabled={loading || recording}
+            disabled={isRecording || isProcessing}
           >
             Upload Audio
           </button>
-
           <input
             ref={fileInputRef}
             type="file"
             accept="audio/*"
             hidden
-            onChange={handleFileChange}
+            onChange={handleFileUpload}
           />
         </div>
 
@@ -165,28 +276,30 @@ export default function App() {
 
         <div className="transcript-box">
           <div className="transcript-header">
-            <span className="transcript-title">TRANSCRIPT</span>
-            <div className="metrics">
-              <span className="metric-pill">
-                Lang: {result?.detected_languages?.length ? result.detected_languages.join(", ") : "—"}
-              </span>
-              <span className="metric-pill">
-                RTF: {result ? result.rtf.toFixed(2) : 0}
-              </span>
-              <span className="metric-pill">
-                Audio: {result ? `${result.audio_duration_sec.toFixed(3)}s` : "0s"}
-              </span>
-            </div>
+            <span className="transcript-title">
+              {isRecording ? "LIVE TRANSCRIPT..." : "TRANSCRIPT"}
+            </span>
+            {metrics && (
+              <div className="metrics">
+                <span className="metric-pill">Lang: {metrics.language}</span>
+                <span className="metric-pill">RTF: {metrics.rtf}</span>
+                <span className="metric-pill">
+                  Audio: {Number(metrics.audio_duration).toFixed(3)}s
+                </span>
+              </div>
+            )}
           </div>
 
           <div className="transcript-content">
-            {loading ? (
-              <p className="placeholder">Transcribing...</p>
-            ) : result?.transcript ? (
-              <p className="transcript-text">{result.transcript}</p>
+            {transcript ? (
+              <p className="transcript-text">{transcript}</p>
             ) : (
               <p className="placeholder">
-                Speak or upload an audio clip to see the transcript here.
+                {isRecording
+                  ? "Listening... speak English, Hindi, or Hinglish."
+                  : isProcessing
+                  ? "Transcribing audio..."
+                  : "Click Start Recording for live transcription or Upload Audio."}
               </p>
             )}
           </div>

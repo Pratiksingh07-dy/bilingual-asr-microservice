@@ -1,4 +1,3 @@
-
 import httpx
 from langdetect import DetectorFactory, LangDetectException, detect_langs
 from app.config import settings
@@ -23,6 +22,20 @@ MERGE_PROMPT = (
     "into one clean transcript. Do NOT translate. Output ONLY the final transcript."
 )
 
+PUNCTUATE_ITN_PROMPT = (
+    "You are a strict speech-to-text post-processor for Hindi, English, and Hinglish transcripts.\n"
+    "Your ONLY job is:\n"
+    "1. Add proper punctuation ('.', ',', '?', and Hindi purn viram '।').\n"
+    "2. Apply proper capitalization to English sentences and acronyms.\n"
+    "3. Apply Inverse Text Normalization (ITN): convert spoken numbers, times, dates, and percentages to standard written form "
+    "(e.g., 'ten a m' -> '10 AM', 'five percent' -> '5%', 'five hundred rupees' -> '₹500').\n\n"
+    "CRITICAL RULES:\n"
+    "- Do NOT translate Hindi to English or English to Hindi.\n"
+    "- Keep Devanagari words in Devanagari and English words in English.\n"
+    "- Do NOT add, remove, summarize, or explain anything.\n"
+    "- Output ONLY the formatted transcript."
+)
+
 
 class SLMRefiner:
     def __init__(self):
@@ -42,7 +55,7 @@ class SLMRefiner:
             )
             print("[SLM] GGUF model loaded successfully.")
 
-    def _call_llm(self, system_prompt: str, user_prompt: str, max_tokens: int = 256) -> str:
+    def _call_llm(self, system_prompt: str, user_prompt: str, max_tokens: int = 512) -> str:
         messages = [
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": user_prompt},
@@ -56,7 +69,7 @@ class SLMRefiner:
             return out["choices"][0]["message"]["content"].strip()
         return ""
 
-    async def _call_vllm(self, system_prompt: str, user_prompt: str, max_tokens: int = 256) -> str:
+    async def _call_vllm(self, system_prompt: str, user_prompt: str, max_tokens: int = 512) -> str:
         messages = [
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": user_prompt},
@@ -74,7 +87,7 @@ class SLMRefiner:
             resp.raise_for_status()
             return resp.json()["choices"][0]["message"]["content"].strip()
 
-    async def _generate(self, system_prompt: str, user_prompt: str, max_tokens: int = 256) -> str:
+    async def _generate(self, system_prompt: str, user_prompt: str, max_tokens: int = 512) -> str:
         if self.backend == "gguf" and self.llm is not None:
             return self._call_llm(system_prompt, user_prompt, max_tokens=max_tokens)
         if self.backend == "vllm":
@@ -94,6 +107,23 @@ class SLMRefiner:
         except LangDetectException:
             return 0.0
 
+    async def format_transcript(self, text: str) -> str:
+        """Stage 4: Add punctuation, capitalization, and ITN without translating or rewriting."""
+        if not text or not text.strip() or self.backend == "passthrough":
+            return text
+
+        try:
+            # Give enough token headroom so long transcripts are not cut off
+            max_tokens = min(1024, max(128, int(len(text) * 1.5)))
+            formatted = await self._generate(PUNCTUATE_ITN_PROMPT, text, max_tokens=max_tokens)
+            if not formatted:
+                return text
+            print(f"[SLM][STAGE4] Formatted: {formatted!r}")
+            return formatted
+        except Exception as e:
+            print(f"[SLM][STAGE4] Error: {e} — returning unformatted text.")
+            return text
+
     async def refine(self, hi_text: str, en_text: str) -> str:
         if not hi_text and not en_text:
             return ""
@@ -108,9 +138,6 @@ class SLMRefiner:
         en_prob = self._en_confidence(en_text)
         print(f"[SLM] langdetect(EN) en_prob={en_prob:.2f}")
 
-        # High-confidence statistical gate:
-        # Real fluent English (short or 30-40s long) scores very high (typically >= 0.85).
-        # Phonetic Hindi hallucinated by Parakeet TDT scores very low (or detects another lang).
         if en_prob >= 0.85:
             print(f"[SLM] Selected EN (langdetect high confidence): {en_text!r}")
             return en_text
@@ -119,7 +146,6 @@ class SLMRefiner:
             print(f"[SLM] Selected HI (EN text is low-confidence English): {hi_text!r}")
             return hi_text
 
-        # Ambiguous zone (0.50 <= en_prob < 0.85, e.g., Hinglish / code-mixed): let Qwen decide
         user_msg = f"HI: {hi_text}\nEN: {en_text}"
         try:
             route = (await self._generate(ROUTER_PROMPT, user_msg, max_tokens=8)).upper()
@@ -133,7 +159,7 @@ class SLMRefiner:
                 print(f"[SLM] Selected EN: {en_text!r}")
                 return en_text
 
-            merged = await self._generate(MERGE_PROMPT, user_msg, max_tokens=256)
+            merged = await self._generate(MERGE_PROMPT, user_msg, max_tokens=512)
             print(f"[SLM] Merged (MIX): {merged!r}")
             return merged or hi_text
 
