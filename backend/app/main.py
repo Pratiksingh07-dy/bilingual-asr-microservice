@@ -56,24 +56,34 @@ def _fast_select_transcript(hi_text: str, en_text: str) -> str:
     if not hi_text and not en_text:
         return ""
     if hi_text and not en_text:
-        return hi_text
+        return hi_text if len(hi_text.strip()) > 2 else ""
     if en_text and not hi_text:
-        return en_text
+        return en_text if len(en_text.strip()) > 2 else ""
     if slm is not None:
         en_prob = slm._en_confidence(en_text)
         if en_prob >= 0.70:
-            return en_text
-        return hi_text
-    return en_text or hi_text
+            return en_text if len(en_text.strip()) > 2 else ""
+        return hi_text if len(hi_text.strip()) > 2 else ""
+    selected = en_text or hi_text
+    return selected if len(selected.strip()) > 2 else ""
 
 
 def _run_asr_on_audio(audio: np.ndarray, apply_energy_gate: bool = False) -> tuple[str, str]:
     assert vad is not None and asr is not None
+
+    if len(audio) == 0:
+        return "", ""
+
+    # Energy gate: drop dead silence / distant background hum
     if apply_energy_gate:
-        # Energy gate: drop quiet, distant background speech
-        rms = float(np.sqrt(np.mean(audio ** 2))) if len(audio) > 0 else 0.0
-        if rms < 0.003:  # Increase to 0.03-0.05 if room is loud; lower to 0.01 if your mic is quiet
+        rms = float(np.sqrt(np.mean(audio ** 2)))
+        if rms < 0.003:
             return "", ""
+
+    # Peak normalization: boost quiet mic audio (0.03-0.08) cleanly to 0.90
+    peak = float(np.max(np.abs(audio)))
+    if peak > 0.01:
+        audio = np.ascontiguousarray(audio * (0.90 / peak), dtype=np.float32)
 
     chunks = vad.extract_speech_chunks(audio)
     if not chunks:
@@ -139,7 +149,7 @@ async def stream_transcribe(websocket: WebSocket):
         return
 
     sr = settings.sample_rate
-    min_chunk_bytes = int(sr * 3.0) * 2  
+    min_chunk_bytes = int(sr * 3.0) * 2
 
     live_buffer = bytearray()
     committed_parts: list[str] = []
@@ -160,6 +170,9 @@ async def stream_transcribe(websocket: WebSocket):
         if hi_text or en_text:
             piece = _fast_select_transcript(hi_text, en_text)
             if piece:
+                # Convert Devanagari chunks to Romanized Hinglish live while recording
+                if slm._has_devanagari(piece):
+                    piece = await slm.format_transcript(piece)
                 committed_parts.append(piece.strip())
                 print(f"[STREAM][LIVE] + {piece!r}")
         total_proc_time += time.perf_counter() - t0
@@ -192,7 +205,7 @@ async def stream_transcribe(websocket: WebSocket):
             await process_chunk(raw_bytes, is_final=True)
 
         final_text = " ".join(committed_parts).strip()
-        if final_text:
+        if final_text:    
             final_text = await slm.format_transcript(final_text)
 
         duration = total_samples / sr
