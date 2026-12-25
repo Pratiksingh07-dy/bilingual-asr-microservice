@@ -65,9 +65,5 @@ class SileroVAD:
             f"max_prob={max_prob:.4f}, threshold={self.threshold}, segments={len(segments)}"
         )
 
-        # Fallback: if audio has real energy but VAD returned 0 segments, pass the whole clip
-        if not segments and len(audio) > 0 and float(np.max(np.abs(audio))) > 0.01:
-            print("[VAD] No segments above threshold; falling back to full audio.")
-            segments.append(audio)
-
+        # If no speech crossed threshold, return empty list instead of feeding silence to ASR
         return segments
