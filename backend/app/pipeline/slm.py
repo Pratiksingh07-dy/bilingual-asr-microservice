@@ -18,20 +18,29 @@ ROUTER_PROMPT = (
 )
 
 MERGE_PROMPT = (
-    "Combine the real Hindi words (in Devanagari) from HI with the real English words (in English) from EN "
-    "into one clean transcript. Do NOT translate. Output ONLY the final transcript."
+    "You are a speech-to-text merger for English and Hinglish.\n"
+    "Combine the real Hindi words from HI and the real English words from EN into one clean transcript.\n"
+    "CRITICAL RULES:\n"
+    "- Output EVERYTHING in Latin/Roman script (natural Hinglish).\n"
+    "- Transliterate any Devanagari Hindi words into Roman letters (e.g., 'मैं ऑफिस जा रहा हूँ' -> 'Main office ja raha hoon').\n"
+    "- Do NOT translate Hindi words into English meanings.\n"
+    "- Keep English words exactly as they are.\n"
+    "- Output ONLY the final transcript."
 )
 
 PUNCTUATE_ITN_PROMPT = (
-    "You are a strict speech-to-text post-processor for Hindi, English, and Hinglish transcripts.\n"
-    "Your ONLY job is:\n"
-    "1. Add proper punctuation ('.', ',', '?', and Hindi purn viram '।').\n"
-    "2. Apply proper capitalization to English sentences and acronyms.\n"
-    "3. Apply Inverse Text Normalization (ITN): convert spoken numbers, times, dates, and percentages to standard written form "
+    "You are a strict speech-to-text post-processor for English and Hinglish transcripts.\n"
+    "Your ONLY jobs are:\n"
+    "1. If the input contains ANY Devanagari (Hindi) script, transliterate it into natural Romanized Hinglish "
+    "(e.g., 'मैं आज ऑफिस जा रहा हूँ' -> 'Main aaj office ja raha hoon'). Do NOT translate Hindi to English.\n"
+    "2. Keep all English words in English exactly as spoken.\n"
+    "3. Add proper punctuation ('.', ',', '?').\n"
+    "4. Apply proper capitalization to sentences and acronyms.\n"
+    "5. Apply Inverse Text Normalization (ITN): convert spoken numbers, times, dates, and percentages to standard written form "
     "(e.g., 'ten a m' -> '10 AM', 'five percent' -> '5%', 'five hundred rupees' -> '₹500').\n\n"
     "CRITICAL RULES:\n"
+    "- Output ONLY in Latin/Roman script. Never output Devanagari.\n"
     "- Do NOT translate Hindi to English or English to Hindi.\n"
-    "- Keep Devanagari words in Devanagari and English words in English.\n"
     "- Do NOT add, remove, summarize, or explain anything.\n"
     "- Output ONLY the formatted transcript."
 )
@@ -94,6 +103,9 @@ class SLMRefiner:
             return await self._call_vllm(system_prompt, user_prompt, max_tokens=max_tokens)
         return ""
 
+    def _has_devanagari(self, text: str) -> bool:
+        return any("\u0900" <= ch <= "\u097f" for ch in text)
+
     def _en_confidence(self, text: str) -> float:
         """Return statistical probability that text is English using langdetect."""
         if not text or not text.strip():
@@ -108,17 +120,18 @@ class SLMRefiner:
             return 0.0
 
     async def format_transcript(self, text: str) -> str:
-        """Stage 4: Add punctuation, capitalization, and ITN without translating or rewriting."""
+        """Stage 4: Transliterate any Hindi (Devanagari) to Hinglish + add punctuation, capitalization, and ITN."""
         if not text or not text.strip() or self.backend == "passthrough":
             return text
 
         try:
-            # Give enough token headroom so long transcripts are not cut off
-            max_tokens = min(1024, max(128, int(len(text) * 1.5)))
+            # Give a little extra token headroom when transliterating Devanagari -> Roman letters
+            multiplier = 2.5 if self._has_devanagari(text) else 1.5
+            max_tokens = min(1024, max(128, int(len(text) * multiplier)))
             formatted = await self._generate(PUNCTUATE_ITN_PROMPT, text, max_tokens=max_tokens)
             if not formatted:
                 return text
-            print(f"[SLM][STAGE4] Formatted: {formatted!r}")
+            print(f"[SLM][STAGE4] Formatted (EN/Hinglish): {formatted!r}")
             return formatted
         except Exception as e:
             print(f"[SLM][STAGE4] Error: {e} — returning unformatted text.")
@@ -152,7 +165,7 @@ class SLMRefiner:
             print(f"[SLM] Router decision: {route!r}")
 
             if "HI" in route and "MIX" not in route:
-                print(f"[SLM] Selected HI: {hi_text!r}")
+                print(f"[SLM] Selected HI (will transliterate to Hinglish in Stage 4): {hi_text!r}")
                 return hi_text
 
             if "EN" in route and "MIX" not in route:
@@ -160,7 +173,7 @@ class SLMRefiner:
                 return en_text
 
             merged = await self._generate(MERGE_PROMPT, user_msg, max_tokens=512)
-            print(f"[SLM] Merged (MIX): {merged!r}")
+            print(f"[SLM] Merged (Hinglish): {merged!r}")
             return merged or hi_text
 
         except Exception as e:
